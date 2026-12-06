@@ -67,16 +67,14 @@ CERT_DIGESTS = {
     c.strip().lower()
     for c in os.environ.get(
         "CERT",
-        "12604969abc2cd0f92fbdd90bf20d3ab87e97c0ed4cf82424a01b8d633057653",
+        "e67c46c294704e5d3717af08507418a2a9122f57d527ccc351ea863c58ab1e12",
     ).split(",")
     if c.strip()
 }
 
 # Discord webhooks (optional)
-# Dedicated Photon webhook preferred; falls back to shared logs/alerts
-WEBHOOK_PHOTON = os.environ.get("WEBHOOK_PHOTON", "")
-WEBHOOK_LOGS = os.environ.get("WEBHOOK_LOGS", "") or WEBHOOK_PHOTON
-WEBHOOK_ALERTS = os.environ.get("WEBHOOK_ALERTS", "") or WEBHOOK_PHOTON or WEBHOOK_LOGS
+WEBHOOK_LOGS = os.environ.get("WEBHOOK_LOGS", "")
+WEBHOOK_ALERTS = os.environ.get("WEBHOOK_ALERTS", "")
 
 # Optional shared cache (Upstash Redis / Vercel KV). Falls back to /tmp SQLite.
 REDIS_URL = os.environ.get("UPSTASH_REDIS_REST_URL") or os.environ.get("KV_REST_API_URL")
@@ -103,126 +101,64 @@ app = Flask(__name__)
 # ---------------------------------------------------------------------------
 # Photon response helpers
 # ---------------------------------------------------------------------------
-def photon_ok(data: dict, detail: Optional[dict] = None) -> Any:
+def photon_ok(data: dict) -> Any:
     """Pass through PlayFab's success payload (ResultCode 1)."""
-    discord_event(
-        "Photon Auth OK",
-        "Player authenticated",
-        detail or {},
-        color=0x00FF00,
-        alert=False,
-    )
     return jsonify(data)
 
 
 def photon_fail(message: str, *, alert: bool = False, detail: Optional[dict] = None) -> Any:
-    discord_event(
-        "Photon Auth Rejected" if alert else "Photon Auth Fail",
-        message,
-        detail or {},
-        color=0xFF0000 if alert else 0xFFA500,
-        alert=alert,
-    )
+    if alert:
+        discord_alert("Photon Auth Rejected", message, detail or {})
+    else:
+        discord_log("Photon Auth Fail", message, detail or {}, color=0xFFA500)
     # Generic message to client — don't leak internal reasons to cheaters
     public = message if env_bool("VERBOSE_CLIENT_ERRORS", False) else "Authentication failed"
     return jsonify({"ResultCode": 2, "Message": public})
 
 
 # ---------------------------------------------------------------------------
-# Discord — every auth attempt is logged
+# Discord
 # ---------------------------------------------------------------------------
 def _code(v: Any) -> str:
     s = str(v if v is not None else "").replace("`", "'")[:1000]
     return f"`{s}`" if s else "`N/A`"
 
 
-def _discord(url: str, title: str, color: int, fields: list, description: str = "") -> None:
+def _discord(url: str, title: str, color: int, fields: list) -> None:
     if not url:
         return
     try:
-        embed: dict = {
-            "title": title,
-            "color": color,
-            "fields": fields[:25],
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "footer": {"text": "Unity Tag Photon Auth"},
-        }
-        if description:
-            embed["description"] = description[:2000]
         requests.post(
             url,
-            json={"embeds": [embed], "username": "Photon Auth"},
+            json={
+                "embeds": [
+                    {
+                        "title": title,
+                        "color": color,
+                        "fields": fields[:25],
+                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "footer": {"text": "Unity Tag Photon Auth"},
+                    }
+                ]
+            },
             timeout=5,
         )
     except Exception as e:
         log.warning("Discord send failed: %s", e)
 
 
-def discord_event(
-    title: str,
-    message: str,
-    detail: dict,
-    *,
-    color: int = 0x00FF00,
-    alert: bool = False,
-) -> None:
-    """Send a structured embed for every auth outcome."""
-    # Preferred order for readability
-    preferred = [
-        "PlayFabId",
-        "HardwareId",
-        "OculusId",
-        "OrgScopedId",
-        "Platform",
-        "OS",
-        "IP",
-        "Method",
-        "Reason",
-        "HasNonce",
-        "HasAttestation",
-        "HasSecret",
-        "UserAgent",
-    ]
-    fields = [{"name": "Result", "value": _code(message), "inline": False}]
-    seen = set()
-    for k in preferred:
-        if k in detail and detail[k] not in (None, ""):
-            fields.append(
-                {
-                    "name": k,
-                    "value": _code(detail[k]),
-                    "inline": k in ("Platform", "OS", "Method", "IP", "HasNonce", "HasAttestation", "HasSecret"),
-                }
-            )
-            seen.add(k)
-    for k, v in detail.items():
-        if k in seen or v in (None, ""):
-            continue
-        # never log raw secrets / tokens / attestation blobs in full
-        lk = str(k).lower()
-        if lk in ("secret", "token", "attestation", "ticket", "nonce"):
-            fields.append({"name": str(k)[:64], "value": _code("[present]" if v else "[missing]"), "inline": True})
-        else:
-            fields.append(
-                {
-                    "name": str(k)[:64],
-                    "value": _code(v),
-                    "inline": len(str(v)) < 48,
-                }
-            )
-
-    url = WEBHOOK_ALERTS if alert else WEBHOOK_LOGS
-    if not url:
-        url = WEBHOOK_PHOTON or WEBHOOK_LOGS or WEBHOOK_ALERTS
-    _discord(url, title, color, fields)
-
-
 def discord_log(title: str, message: str, detail: dict, color: int = 0x00FF00) -> None:
-    discord_event(title, message, detail, color=color, alert=False)
+    fields = [{"name": "Message", "value": _code(message), "inline": False}]
+    for k, v in detail.items():
+        fields.append({"name": str(k)[:64], "value": _code(v), "inline": len(str(v)) < 40})
+    _discord(WEBHOOK_LOGS, title, color, fields)
 
 
 def discord_alert(title: str, message: str, detail: dict) -> None:
-    discord_event(title, message, detail, color=0xFF0000, alert=True)
+    fields = [{"name": "Message", "value": _code(message), "inline": False}]
+    for k, v in detail.items():
+        fields.append({"name": str(k)[:64], "value": _code(v), "inline": len(str(v)) < 40})
+    _discord(WEBHOOK_ALERTS or WEBHOOK_LOGS, title, 0xFF0000, fields)
 
 
 # ---------------------------------------------------------------------------
@@ -519,11 +455,7 @@ def get_param(body: Optional[dict], name: str) -> Optional[str]:
 @app.route("/photon/authenticate", methods=["GET", "POST"])
 def photon_authenticate():
     ip = client_ip()
-    detail_base = {
-        "IP": ip,
-        "Method": request.method,
-        "UserAgent": (request.headers.get("User-Agent") or "")[:120],
-    }
+    detail_base = {"IP": ip, "Method": request.method}
 
     if rate_limited(ip):
         return photon_fail(
@@ -537,11 +469,6 @@ def photon_authenticate():
         raw = request.get_json(silent=True, force=True)
         if isinstance(raw, dict):
             body = {str(k).lower(): v for k, v in raw.items()}
-
-    # Snapshot what the client sent (presence only for secrets)
-    detail_base["HasSecret"] = "yes" if (get_param(body, "secret") or "") else "no"
-    detail_base["HasNonce"] = "yes" if (get_param(body, "nonce") or "") else "no"
-    detail_base["HasAttestation"] = "yes" if (get_param(body, "attestation") or "") else "no"
 
     # 1) Shared secret
     if REQUIRE_SECRET and PHOTON_SECRET:
@@ -638,7 +565,13 @@ def photon_authenticate():
             cache_add(key)
             detail_base["OrgScopedId"] = org
 
-    return photon_ok(playfab, detail=detail_base)
+    discord_log(
+        "Photon Auth OK",
+        "Player authenticated",
+        detail_base,
+        color=0x00FF00,
+    )
+    return photon_ok(playfab)
 
 
 @app.route("/", methods=["GET"])
