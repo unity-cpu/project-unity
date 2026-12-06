@@ -56,14 +56,10 @@ ACCESS_TOKEN = os.environ.get("ACCESS_TOKEN", "")          # Meta / Oculus app a
 PHOTON_SECRET = os.environ.get("PHOTON_SECRET", "")        # must match client PHOTON_SECRET
 PLAYFAB_TITLE_ID = os.environ.get("PLAYFAB_TITLE_ID", "")  # e.g. 1C138B
 PLAYFAB_SECRET_KEY = os.environ.get("PLAYFAB_SECRET_KEY", "")  # server secret (for bans)
-# Must match Vercel TOKEN_SECRET (session tokens from /api/auth)
-TOKEN_SECRET = os.environ.get("TOKEN_SECRET") or os.environ.get("VERCEL_CLIENT_KEY") or ""
 
 REQUIRE_ATTESTATION = env_bool("REQUIRE_ATTESTATION", False)
 REQUIRE_ANDROID = env_bool("REQUIRE_ANDROID", True)       # default ON — block PC
 REQUIRE_SECRET = env_bool("REQUIRE_SECRET", True)
-# Client must send sessionToken from Vercel /api/auth (or POST /photon/token)
-REQUIRE_SESSION_TOKEN = env_bool("REQUIRE_SESSION_TOKEN", True)
 
 VALID_PACKAGE = os.environ.get("VALID_PACKAGE", "com.UnityTag")
 # Accept one or more package cert digests (comma-separated)
@@ -71,7 +67,7 @@ CERT_DIGESTS = {
     c.strip().lower()
     for c in os.environ.get(
         "CERT",
-        "e67c46c294704e5d3717af08507418a2a9122f57d527ccc351ea863c58ab1e12",
+        "12604969abc2cd0f92fbdd90bf20d3ab87e97c0ed4cf82424a01b8d633057653",
     ).split(",")
     if c.strip()
 }
@@ -86,17 +82,7 @@ WEBHOOK_ALERTS = os.environ.get("WEBHOOK_ALERTS", "") or WEBHOOK_PHOTON or WEBHO
 REDIS_URL = os.environ.get("UPSTASH_REDIS_REST_URL") or os.environ.get("KV_REST_API_URL")
 REDIS_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN") or os.environ.get("KV_REST_API_TOKEN")
 
-META_FIELDS = {
-    "oculus_id",
-    "nonce",
-    "attestation",
-    "hardwareid",
-    "hardware_id",
-    "hwid",
-    "sessiontoken",
-    "session_token",
-    "authtoken",
-}
+META_FIELDS = {"oculus_id", "nonce", "attestation", "hardwareid", "hardware_id", "hwid"}
 CACHE_SECONDS = env_int("ATTESTATION_CACHE_SECONDS", 900)
 PLAYFAB_TIMEOUT = env_int("PLAYFAB_TIMEOUT", 10)
 META_TIMEOUT = env_int("META_TIMEOUT", 10)
@@ -237,64 +223,6 @@ def discord_log(title: str, message: str, detail: dict, color: int = 0x00FF00) -
 
 def discord_alert(title: str, message: str, detail: dict) -> None:
     discord_event(title, message, detail, color=0xFF0000, alert=True)
-
-
-# ---------------------------------------------------------------------------
-# Session tokens (compatible with Vercel lib/token.ts)
-# Format: base64url(json({sub,hwid,iat,exp})).base64url(hmac_sha256)
-# ---------------------------------------------------------------------------
-def _b64url_decode(s: str) -> bytes:
-    pad = "=" * (-len(s) % 4)
-    return base64.urlsafe_b64decode(s + pad)
-
-
-def _b64url_encode(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-
-def verify_session_token(token: str) -> Optional[dict]:
-    """Verify HMAC session token. Returns claims dict or None."""
-    if not TOKEN_SECRET or not token or "." not in token:
-        return None
-    try:
-        payload_b64, sig_b64 = token.split(".", 1)
-        expected = hmac.new(
-            TOKEN_SECRET.encode("utf-8"),
-            payload_b64.encode("utf-8"),
-            hashlib.sha256,
-        ).digest()
-        expected_b64 = _b64url_encode(expected)
-        if not hmac.compare_digest(sig_b64, expected_b64):
-            return None
-        claims = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
-        if not isinstance(claims, dict) or "exp" not in claims:
-            return None
-        if int(time.time()) > int(claims["exp"]):
-            return None
-        return claims
-    except Exception:
-        return None
-
-
-def issue_session_token(sub: str, hwid: str = "", ttl: int = 3600) -> Tuple[str, int]:
-    """Issue a session token (same shape as Vercel). Returns (token, expiresAt)."""
-    if not TOKEN_SECRET:
-        raise RuntimeError("TOKEN_SECRET not configured")
-    now = int(time.time())
-    exp = now + max(60, ttl)
-    claims = {
-        "sub": str(sub or "")[:120],
-        "hwid": str(hwid or "")[:120],
-        "iat": now,
-        "exp": exp,
-    }
-    payload_b64 = _b64url_encode(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
-    sig = hmac.new(
-        TOKEN_SECRET.encode("utf-8"),
-        payload_b64.encode("utf-8"),
-        hashlib.sha256,
-    ).digest()
-    return f"{payload_b64}.{_b64url_encode(sig)}", exp
 
 
 # ---------------------------------------------------------------------------
@@ -621,25 +549,6 @@ def photon_authenticate():
         if not hmac.compare_digest(str(supplied), PHOTON_SECRET):
             return photon_fail("Forbidden", alert=True, detail={**detail_base})
 
-    # 1b) Short-lived session token (from Vercel /api/auth or /photon/token)
-    session_token = (
-        get_param(body, "sessionToken")
-        or get_param(body, "session_token")
-        or get_param(body, "authToken")
-        or ""
-    )
-    detail_base["HasSessionToken"] = "yes" if session_token else "no"
-    if REQUIRE_SESSION_TOKEN:
-        claims = verify_session_token(session_token)
-        if not claims:
-            return photon_fail(
-                "Invalid or missing session token",
-                alert=True,
-                detail={**detail_base},
-            )
-        detail_base["TokenSub"] = claims.get("sub", "")
-        detail_base["TokenHwid"] = claims.get("hwid", "")
-
     # 2) PlayFab credentials
     username = get_param(body, "username")
     token = get_param(body, "token")
@@ -732,45 +641,6 @@ def photon_authenticate():
     return photon_ok(playfab, detail=detail_base)
 
 
-@app.route("/photon/token", methods=["POST"])
-def photon_token():
-    """
-    Issue a short-lived session token for Photon auth.
-    Body/query: secret, username (or customId), hardwareId (optional)
-    Requires PHOTON_SECRET. Same token format as Vercel /api/auth.
-    """
-    body = None
-    raw = request.get_json(silent=True, force=True)
-    if isinstance(raw, dict):
-        body = {str(k).lower(): v for k, v in raw.items()}
-
-    if not PHOTON_SECRET or not TOKEN_SECRET:
-        return jsonify({"ok": False, "reason": "server misconfigured"}), 500
-
-    supplied = get_param(body, "secret") or ""
-    if not hmac.compare_digest(str(supplied), PHOTON_SECRET):
-        return jsonify({"ok": False, "reason": "forbidden"}), 401
-
-    sub = get_param(body, "username") or get_param(body, "customId") or get_param(body, "sub") or ""
-    hwid = get_param(body, "hardwareId") or get_param(body, "hwid") or ""
-    if not sub:
-        return jsonify({"ok": False, "reason": "missing username"}), 400
-
-    ttl = env_int("TOKEN_TTL_SECONDS", 3600)
-    try:
-        token, exp = issue_session_token(sub, hwid, ttl)
-    except Exception as e:
-        return jsonify({"ok": False, "reason": str(e)}), 500
-
-    discord_log(
-        "Photon Token Issued",
-        "Session token minted",
-        {"Sub": sub, "HardwareId": hwid, "ExpiresAt": exp},
-        color=0x00FFFF,
-    )
-    return jsonify({"ok": True, "token": token, "expiresAt": exp, "tokenExpiresIn": ttl})
-
-
 @app.route("/", methods=["GET"])
 def home():
     return jsonify(
@@ -779,7 +649,6 @@ def home():
             "service": "unity-tag-photon-auth",
             "require_android": REQUIRE_ANDROID,
             "require_attestation": REQUIRE_ATTESTATION,
-            "require_session_token": REQUIRE_SESSION_TOKEN,
         }
     )
 
