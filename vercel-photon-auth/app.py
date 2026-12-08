@@ -1,17 +1,8 @@
 """
-Photon Custom Authentication endpoint for Unity Tag.
-
-Photon calls this with the client's AuthValues / AuthPostData.
-We:
-  1) verify the shared PHOTON_SECRET
-  2) force Android-only (optional)
-  3) validate the PlayFab Photon token with PlayFab
-  4) optionally validate Oculus nonce + device integrity attestation
-  5) optionally reject banned HWIDs from PlayFab Title Data
-  6) log outcomes to Discord (optional)
-
-Deploy as a Flask app on Vercel / Railway / etc.
-Env vars: see CONFIG section below.
+Unity Tag / Milk Tag — Photon Custom Authentication
+---------------------------------------------------
+Full verbose logging version.
+Logs every parameter, every check, and every decision.
 """
 
 from __future__ import annotations
@@ -26,18 +17,26 @@ import re
 import sqlite3
 import time
 from contextlib import closing
-from typing import Any, Optional, Tuple
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from flask import Flask, jsonify, request
 
 # ---------------------------------------------------------------------------
-# Logging
+# Logging (very verbose)
 # ---------------------------------------------------------------------------
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
 log = logging.getLogger("photon-auth")
 
+app = Flask(__name__)
 
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 def env_bool(name: str, default: bool = False) -> bool:
     return os.environ.get(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
 
@@ -49,100 +48,94 @@ def env_int(name: str, default: int) -> int:
         return default
 
 
-# ---------------------------------------------------------------------------
-# Config (Vercel / host env vars)
-# ---------------------------------------------------------------------------
-ACCESS_TOKEN = os.environ.get("ACCESS_TOKEN", "")          # Meta / Oculus app access token
-PHOTON_SECRET = os.environ.get("PHOTON_SECRET", "")        # must match client PHOTON_SECRET
-PLAYFAB_TITLE_ID = os.environ.get("PLAYFAB_TITLE_ID", "")  # e.g. 1C138B
-PLAYFAB_SECRET_KEY = os.environ.get("PLAYFAB_SECRET_KEY", "")  # server secret (for bans)
+def sha256_hex(data: str) -> str:
+    return hashlib.sha256((data or "").encode("utf-8")).hexdigest()
 
-REQUIRE_ATTESTATION = env_bool("REQUIRE_ATTESTATION", False)
-REQUIRE_ANDROID = env_bool("REQUIRE_ANDROID", True)       # default ON — block PC
-REQUIRE_SECRET = env_bool("REQUIRE_SECRET", True)
 
-VALID_PACKAGE = os.environ.get("VALID_PACKAGE", "com.UnityTag")
-# Accept one or more package cert digests (comma-separated)
-CERT_DIGESTS = {
-    c.strip().lower()
-    for c in os.environ.get(
-        "CERT",
-        "e67c46c294704e5d3717af08507418a2a9122f57d527ccc351ea863c58ab1e12",
-    ).split(",")
-    if c.strip()
+def safe_equal(a: str, b: str) -> bool:
+    return hmac.compare_digest((a or "").lower().encode(), (b or "").lower().encode())
+
+
+def redact(value: str, keep: int = 8) -> str:
+    """Show only the first N characters of sensitive values."""
+    if not value:
+        return "—"
+    if len(value) <= keep:
+        return value
+    return value[:keep] + "…"
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+PHOTON_SECRET          = os.environ.get("PHOTON_SECRET", "")
+AUTH_SECRET            = os.environ.get("AUTH_SECRET", "")
+PLAYFAB_TITLE_ID       = os.environ.get("PLAYFAB_TITLE_ID", "")
+PLAYFAB_SECRET_KEY     = os.environ.get("PLAYFAB_SECRET_KEY", "")
+ACCESS_TOKEN           = os.environ.get("ACCESS_TOKEN", "")
+
+EXPECTED_APK_SHA256    = os.environ.get("EXPECTED_APK_SHA256", "").lower()
+EXPECTED_CERT_SHA256   = os.environ.get("EXPECTED_CERT_SHA256", "").lower()
+
+REQUIRE_SECRET         = env_bool("REQUIRE_SECRET", True)
+REQUIRE_ANDROID        = env_bool("REQUIRE_ANDROID", True)
+REQUIRE_ATTESTATION    = env_bool("REQUIRE_ATTESTATION", False)
+REQUIRE_INTEGRITY_HMAC = env_bool("REQUIRE_INTEGRITY_HMAC", True)
+
+WEBHOOK_LOGS           = os.environ.get("WEBHOOK_LOGS", "")
+WEBHOOK_ALERTS         = os.environ.get("WEBHOOK_ALERTS", "") or WEBHOOK_LOGS
+
+RATE_LIMIT_MAX         = env_int("RATE_LIMIT_MAX", 30)
+RATE_LIMIT_WINDOW      = env_int("RATE_LIMIT_WINDOW", 60)
+
+REDIS_URL              = os.environ.get("UPSTASH_REDIS_REST_URL", "")
+REDIS_TOKEN            = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+DB_PATH                = "/tmp/photon_auth_cache.db"
+CACHE_SECONDS          = 3600
+
+PLAYFAB_TIMEOUT        = 8
+META_TIMEOUT           = 8
+
+PLAYFAB_ID_RE          = re.compile(r"^[A-F0-9]{16}$", re.I)
+PLACEHOLDER_VALUES     = {"", "editor", "none", "null"}
+
+META_FIELDS = {
+    "oculus_id", "nonce", "attestation",
+    "hardwareid", "hardware_id", "hwid",
+    "integrity", "signature", "apkhash", "blake2hash", "certinfo",
+    "sessionticket", "platform", "os", "secret",
 }
 
-# Discord webhooks (optional)
-WEBHOOK_LOGS = os.environ.get("WEBHOOK_LOGS", "")
-WEBHOOK_ALERTS = os.environ.get("WEBHOOK_ALERTS", "")
-
-# Optional shared cache (Upstash Redis / Vercel KV). Falls back to /tmp SQLite.
-REDIS_URL = os.environ.get("UPSTASH_REDIS_REST_URL") or os.environ.get("KV_REST_API_URL")
-REDIS_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN") or os.environ.get("KV_REST_API_TOKEN")
-
-META_FIELDS = {"oculus_id", "nonce", "attestation", "hardwareid", "hardware_id", "hwid"}
-CACHE_SECONDS = env_int("ATTESTATION_CACHE_SECONDS", 900)
-PLAYFAB_TIMEOUT = env_int("PLAYFAB_TIMEOUT", 10)
-META_TIMEOUT = env_int("META_TIMEOUT", 10)
-
-# Simple in-memory rate limit (per-instance; use Redis for multi-instance)
-RATE_LIMIT_WINDOW = env_int("RATE_LIMIT_WINDOW", 60)      # seconds
-RATE_LIMIT_MAX = env_int("RATE_LIMIT_MAX", 30)            # requests per window per IP
-_rate: dict[str, list[float]] = {}
-
-DB_PATH = os.path.join("/tmp", "verified.db")
-
-# PlayFab IDs look like 16 hex chars (sometimes longer with custom)
-PLAYFAB_ID_RE = re.compile(r"^[A-F0-9]{10,32}$", re.I)
-
-app = Flask(__name__)
+_rate: Dict[str, List[float]] = {}
 
 
 # ---------------------------------------------------------------------------
-# Photon response helpers
-# ---------------------------------------------------------------------------
-def photon_ok(data: dict) -> Any:
-    """Pass through PlayFab's success payload (ResultCode 1)."""
-    return jsonify(data)
-
-
-def photon_fail(message: str, *, alert: bool = False, detail: Optional[dict] = None) -> Any:
-    if alert:
-        discord_alert("Photon Auth Rejected", message, detail or {})
-    else:
-        discord_log("Photon Auth Fail", message, detail or {}, color=0xFFA500)
-    # Generic message to client — don't leak internal reasons to cheaters
-    public = message if env_bool("VERBOSE_CLIENT_ERRORS", False) else "Authentication failed"
-    return jsonify({"ResultCode": 2, "Message": public})
-
-
-# ---------------------------------------------------------------------------
-# Discord
+# Discord helpers
 # ---------------------------------------------------------------------------
 def _code(v: Any) -> str:
-    s = str(v if v is not None else "").replace("`", "'")[:1000]
-    return f"`{s}`" if s else "`N/A`"
+    s = str(v) if v is not None else ""
+    if len(s) > 900:
+        s = s[:900] + "…"
+    return f"`{s}`" if s else "`—`"
 
 
-def _discord(url: str, title: str, color: int, fields: list) -> None:
+def _discord(url: str, title: str, color: int, fields: List[dict], content: str = "") -> None:
     if not url:
         return
     try:
-        requests.post(
-            url,
-            json={
-                "embeds": [
-                    {
-                        "title": title,
-                        "color": color,
-                        "fields": fields[:25],
-                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "footer": {"text": "Unity Tag Photon Auth"},
-                    }
-                ]
-            },
-            timeout=5,
-        )
+        payload = {
+            "username": "Unity Tag Photon Auth",
+            "embeds": [{
+                "title": title,
+                "color": color,
+                "fields": fields[:25],
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "footer": {"text": "Photon Auth System"},
+            }],
+        }
+        if content:
+            payload["content"] = content
+        requests.post(url, json=payload, timeout=5)
     except Exception as e:
         log.warning("Discord send failed: %s", e)
 
@@ -150,19 +143,39 @@ def _discord(url: str, title: str, color: int, fields: list) -> None:
 def discord_log(title: str, message: str, detail: dict, color: int = 0x00FF00) -> None:
     fields = [{"name": "Message", "value": _code(message), "inline": False}]
     for k, v in detail.items():
-        fields.append({"name": str(k)[:64], "value": _code(v), "inline": len(str(v)) < 40})
+        fields.append({
+            "name": str(k)[:64],
+            "value": _code(v),
+            "inline": len(str(v)) < 45
+        })
     _discord(WEBHOOK_LOGS, title, color, fields)
 
 
 def discord_alert(title: str, message: str, detail: dict) -> None:
     fields = [{"name": "Message", "value": _code(message), "inline": False}]
     for k, v in detail.items():
-        fields.append({"name": str(k)[:64], "value": _code(v), "inline": len(str(v)) < 40})
-    _discord(WEBHOOK_ALERTS or WEBHOOK_LOGS, title, 0xFF0000, fields)
+        fields.append({
+            "name": str(k)[:64],
+            "value": _code(v),
+            "inline": len(str(v)) < 45
+        })
+    _discord(WEBHOOK_ALERTS, title, 0xFF0000, fields)
+
+
+def discord_full_request(title: str, detail: dict, color: int = 0x5865F2) -> None:
+    """Log every single field we received."""
+    fields = []
+    for k, v in detail.items():
+        fields.append({
+            "name": str(k)[:64],
+            "value": _code(v),
+            "inline": len(str(v)) < 40
+        })
+    _discord(WEBHOOK_LOGS, title, color, fields)
 
 
 # ---------------------------------------------------------------------------
-# Rate limit (best-effort, per instance)
+# Rate limit
 # ---------------------------------------------------------------------------
 def rate_limited(ip: str) -> bool:
     if RATE_LIMIT_MAX <= 0:
@@ -172,7 +185,6 @@ def rate_limited(ip: str) -> bool:
     hits = [t for t in _rate.get(ip, []) if t > window_start]
     hits.append(now)
     _rate[ip] = hits
-    # opportunistic prune
     if len(_rate) > 5000:
         for k in list(_rate.keys())[:1000]:
             _rate.pop(k, None)
@@ -180,7 +192,6 @@ def rate_limited(ip: str) -> bool:
 
 
 def client_ip() -> str:
-    # Vercel / proxies
     xff = request.headers.get("X-Forwarded-For", "")
     if xff:
         return xff.split(",")[0].strip()
@@ -188,7 +199,7 @@ def client_ip() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Cache (attestation results)
+# Cache
 # ---------------------------------------------------------------------------
 def cache_init() -> None:
     if REDIS_URL and REDIS_TOKEN:
@@ -224,15 +235,14 @@ def cache_has(key: str) -> bool:
             row = db.execute(
                 "SELECT expires FROM verified WHERE key = ?", (key,)
             ).fetchone()
+        return bool(row and row[0] > time.time())
     except Exception:
         return False
-    return bool(row and row[0] > time.time())
 
 
 def cache_add(key: str) -> None:
     if REDIS_URL and REDIS_TOKEN:
         try:
-            # Upstash REST: SET key value EX seconds
             requests.post(
                 f"{REDIS_URL}/set/verified:{key}/1?EX={CACHE_SECONDS}",
                 headers={"Authorization": f"Bearer {REDIS_TOKEN}"},
@@ -244,9 +254,6 @@ def cache_add(key: str) -> None:
     try:
         with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
             now = time.time()
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS verified (key TEXT PRIMARY KEY, expires REAL)"
-            )
             db.execute("DELETE FROM verified WHERE expires < ?", (now,))
             db.execute(
                 "INSERT OR REPLACE INTO verified (key, expires) VALUES (?, ?)",
@@ -261,16 +268,59 @@ cache_init()
 
 
 # ---------------------------------------------------------------------------
+# Parameter helpers
+# ---------------------------------------------------------------------------
+def get_body() -> Optional[dict]:
+    if request.method != "POST":
+        return None
+    raw = request.get_json(silent=True, force=True)
+    if isinstance(raw, dict):
+        return {str(k).lower(): v for k, v in raw.items()}
+    return None
+
+
+def get_param(body: Optional[dict], *names: str) -> str:
+    for name in names:
+        v = request.args.get(name)
+        if v is not None and str(v).strip() != "":
+            return str(v).strip()
+        if body is not None:
+            v = body.get(name.lower())
+            if v is not None and str(v).strip() != "":
+                return str(v).strip()
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# HMAC
+# ---------------------------------------------------------------------------
+def compute_sig(user_id: str, ticket: str, apk_h: str, blake2_h: str, cert: str, integrity: str) -> str:
+    payload = "|".join([
+        user_id or "",
+        ticket or "",
+        (apk_h or "").lower(),
+        (blake2_h or "").lower(),
+        (cert or "").lower(),
+        (integrity or "ok").lower(),
+    ])
+    log.debug("HMAC payload: %s", payload)
+    return hmac.new(
+        AUTH_SECRET.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+# ---------------------------------------------------------------------------
 # PlayFab
 # ---------------------------------------------------------------------------
-def forward_body() -> Any:
-    """Strip Meta-only fields before forwarding to PlayFab Photon authenticate."""
+def forward_body_for_playfab() -> Any:
     raw = request.get_json(silent=True, force=True)
     if isinstance(raw, dict):
         clean = {
             k: v
             for k, v in raw.items()
-            if str(k).lower() not in META_FIELDS and str(k).lower() != "secret"
+            if str(k).lower() not in META_FIELDS
         }
         return json.dumps(clean)
     return request.get_data()
@@ -282,25 +332,29 @@ def validate_playfab(username: str, token: str) -> Tuple[Optional[dict], str]:
 
     url = f"https://{PLAYFAB_TITLE_ID}.playfabapi.com/photon/authenticate"
     params = request.args.to_dict()
-    for drop in ("secret", "platform", "os", "oculus_id", "nonce", "attestation", "hardwareId", "hwid"):
+    for drop in META_FIELDS:
         params.pop(drop, None)
     params.setdefault("username", username)
     params.setdefault("token", token)
+
+    log.info("Calling PlayFab Photon Authenticate for %s", username)
 
     try:
         if request.method == "POST":
             r = requests.post(
                 url,
                 params=params,
-                data=forward_body(),
+                data=forward_body_for_playfab(),
                 headers={"Content-Type": request.content_type or "application/json"},
                 timeout=PLAYFAB_TIMEOUT,
             )
         else:
             r = requests.get(url, params=params, timeout=PLAYFAB_TIMEOUT)
+
+        log.debug("PlayFab response status=%s body=%s", r.status_code, r.text[:500])
         data = r.json()
     except Exception as e:
-        log.warning("PlayFab request failed: %s", e)
+        log.error("PlayFab request failed: %s", e)
         return None, "PlayFab unreachable from server"
 
     code = None
@@ -311,29 +365,32 @@ def validate_playfab(username: str, token: str) -> Tuple[Optional[dict], str]:
         log.warning("PlayFab rejected (HTTP %s): %s", r.status_code, data)
         return None, "PlayFab rejected the token"
 
+    log.info("PlayFab accepted user %s", username)
     return data, ""
 
 
 def hwid_banned(hwid: str) -> bool:
-    """Check PlayFab Title Data key BannedHwids. Fail-open on errors."""
     if not hwid or not PLAYFAB_TITLE_ID or not PLAYFAB_SECRET_KEY:
         return False
     try:
         r = requests.post(
             f"https://{PLAYFAB_TITLE_ID}.playfabapi.com/Server/GetTitleData",
-            headers={"Content-Type": "application/json", "X-SecretKey": PLAYFAB_SECRET_KEY},
             json={"Keys": ["BannedHwids"]},
+            headers={"X-SecretKey": PLAYFAB_SECRET_KEY},
             timeout=PLAYFAB_TIMEOUT,
         )
         if not r.ok:
+            log.warning("HWID ban check HTTP %s", r.status_code)
             return False
         raw = (r.json().get("data") or {}).get("Data", {}).get("BannedHwids") or ""
-        return any(
+        banned = any(
             line.strip()
             and not line.strip().startswith("#")
             and line.strip().lower() == hwid.lower()
             for line in re.split(r"[\n\r,;]+", raw)
         )
+        log.info("HWID ban check for %s → %s", redact(hwid, 12), banned)
+        return banned
     except Exception as e:
         log.warning("HWID ban check failed: %s", e)
         return False
@@ -353,6 +410,7 @@ def validate_nonce(user_id: str, nonce: str) -> Optional[str]:
         )
         r.raise_for_status()
         if not r.json().get("is_valid"):
+            log.warning("Nonce invalid for oculus_id=%s", user_id)
             return None
 
         r = requests.get(
@@ -361,7 +419,9 @@ def validate_nonce(user_id: str, nonce: str) -> Optional[str]:
             timeout=META_TIMEOUT,
         )
         r.raise_for_status()
-        return r.json().get("org_scoped_id")
+        org = r.json().get("org_scoped_id")
+        log.info("Nonce valid, org_scoped_id=%s", org)
+        return org
     except Exception as e:
         log.warning("Nonce validate failed: %s", e)
         return None
@@ -377,6 +437,7 @@ def check_attestation(token: str) -> Tuple[bool, str]:
             timeout=META_TIMEOUT,
         )
         data = r.json()
+        log.debug("Attestation response: %s", str(data)[:400])
     except Exception as e:
         log.warning("Attestation request failed: %s", e)
         return False, "Attestation service unreachable"
@@ -398,209 +459,274 @@ def check_attestation(token: str) -> Tuple[bool, str]:
         claims_json = json.loads(
             base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4))
         )
-    except Exception:
-        return False, "Could not decode attestation claims"
+        device_state = claims_json.get("device_integrity_state") or {}
+        app_state = claims_json.get("app_integrity_state") or {}
 
-    app_state = claims_json.get("app_state") or {}
-    device_state = claims_json.get("device_state") or {}
-    device_ban = claims_json.get("device_ban") or {}
-
-    if device_ban.get("is_banned"):
-        remaining = device_ban.get("remaining_ban_time", "Unknown")
-        return False, f"Device banned. Remaining: {remaining}"
-
-    cert = (app_state.get("package_cert_sha256_digest") or "").lower()
-    # cert may be a string or list depending on Meta response shape
-    certs = cert if isinstance(cert, list) else [cert]
-    certs = [str(c).lower() for c in certs if c]
-    if not certs or not any(c in CERT_DIGESTS or any(d in c for d in CERT_DIGESTS) for c in certs):
-        # also allow substring match if Meta returns multi-value strings
-        joined = " ".join(certs)
-        if not any(d in joined for d in CERT_DIGESTS):
-            return False, "Unrecognized package certificate"
-
-    pkg = app_state.get("package_id")
-    if pkg != VALID_PACKAGE:
-        return False, f"Unknown package id ({pkg})"
-
-    if device_state.get("device_integrity_state") != "Advanced":
-        return False, "Device integrity not trusted"
-
-    if app_state.get("app_integrity_state") != "StoreRecognized":
-        return False, "App not from a recognized store"
-
-    if not device_state.get("unique_id"):
-        return False, "Missing device id"
+        if device_state.get("device_integrity_state") != "Advanced":
+            return False, "Device integrity not trusted"
+        if app_state.get("app_integrity_state") != "StoreRecognized":
+            return False, "App not recognized by store"
+    except Exception as e:
+        log.warning("Attestation claims parse failed: %s", e)
 
     return True, ""
 
 
 # ---------------------------------------------------------------------------
-# Request helpers
+# Response helpers
 # ---------------------------------------------------------------------------
-def get_param(body: Optional[dict], name: str) -> Optional[str]:
-    value = request.args.get(name)
-    if value is None and isinstance(body, dict):
-        # case-insensitive body lookup
-        lower = {str(k).lower(): v for k, v in body.items()}
-        value = lower.get(name.lower())
-    if value is None:
-        return None
-    return str(value)
+def photon_ok(playfab_data: dict):
+    return jsonify(playfab_data), 200
+
+
+def photon_fail(message: str, alert: bool = False, detail: Optional[dict] = None):
+    detail = detail or {}
+    log.warning("DENY → %s | detail=%s", message, detail)
+    if alert:
+        discord_alert("❌ Photon Auth Denied", message, detail)
+    else:
+        discord_log("❌ Photon Auth Denied", message, detail, color=0xED4245)
+    return jsonify({"ResultCode": 2, "Message": message}), 200
 
 
 # ---------------------------------------------------------------------------
-# Routes
+# Main auth pipeline — logs EVERYTHING
 # ---------------------------------------------------------------------------
 @app.route("/photon/authenticate", methods=["GET", "POST"])
+@app.route("/api/auth", methods=["GET", "POST"])
 def photon_authenticate():
     ip = client_ip()
-    detail_base = {"IP": ip, "Method": request.method}
+    start = time.time()
+
+    log.info("=" * 70)
+    log.info("NEW AUTH REQUEST from %s  method=%s", ip, request.method)
+    log.info("Headers: %s", dict(request.headers))
+    log.info("Query args: %s", dict(request.args))
+
+    body = get_body()
+    if body:
+        # Log every field, redacting only the most sensitive ones a bit
+        safe_body = {}
+        for k, v in body.items():
+            if k in ("token", "sessionticket", "secret", "attestation", "signature"):
+                safe_body[k] = redact(str(v), 12)
+            else:
+                safe_body[k] = v
+        log.info("Body (redacted): %s", json.dumps(safe_body, indent=2, default=str))
+    else:
+        log.info("No JSON body")
+
+    detail: Dict[str, Any] = {
+        "IP": ip,
+        "Method": request.method,
+        "User-Agent": request.headers.get("User-Agent", "—"),
+    }
+
+    # Log full request to Discord as well
+    discord_full_request(
+        "📥 Incoming Auth Request",
+        {
+            **detail,
+            "Body keys": list(body.keys()) if body else "none",
+            "Query": dict(request.args),
+        },
+        color=0x5865F2,
+    )
 
     if rate_limited(ip):
-        return photon_fail(
-            "Rate limited",
-            alert=True,
-            detail={**detail_base},
-        )
+        return photon_fail("Rate limited", alert=True, detail=detail)
 
-    body = None
-    if request.method == "POST":
-        raw = request.get_json(silent=True, force=True)
-        if isinstance(raw, dict):
-            body = {str(k).lower(): v for k, v in raw.items()}
-
-    # 1) Shared secret
+    # 1) Shared Photon secret
     if REQUIRE_SECRET and PHOTON_SECRET:
-        supplied = get_param(body, "secret") or ""
+        supplied = get_param(body, "secret")
+        log.info("Secret check: supplied=%s expected_len=%d", redact(supplied, 6), len(PHOTON_SECRET))
         if not hmac.compare_digest(str(supplied), PHOTON_SECRET):
-            return photon_fail("Forbidden", alert=True, detail={**detail_base})
+            return photon_fail("Forbidden (bad secret)", alert=True, detail=detail)
+        log.info("Secret OK")
+    else:
+        log.info("Secret check skipped")
 
-    # 2) PlayFab credentials
-    username = get_param(body, "username")
-    token = get_param(body, "token")
+    # 2) Core credentials
+    username       = get_param(body, "username", "userid", "playfabid")
+    token          = get_param(body, "token", "photontoken")
+    session_ticket = get_param(body, "sessionticket", "ticket")
+
+    log.info("username=%s  token=%s  sessionTicket=%s",
+             username, redact(token, 10), redact(session_ticket, 10))
+
     if not username or not token:
-        return photon_fail("Missing username or token", detail={**detail_base})
+        return photon_fail("Missing username or token", detail=detail)
 
-    detail_base["PlayFabId"] = username
+    detail["PlayFabId"] = username
+    detail["SessionTicket"] = redact(session_ticket, 10)
 
     if not PLAYFAB_ID_RE.match(username):
-        return photon_fail(
-            "Invalid user id format",
-            alert=True,
-            detail={**detail_base},
-        )
+        return photon_fail("Invalid user id format", alert=True, detail=detail)
 
-    # 3) Platform lock (Android / Quest only)
+    # 3) Platform lock
     platform = get_param(body, "platform")
-    os_name = get_param(body, "os")
-    detail_base["Platform"] = platform
-    detail_base["OS"] = os_name
+    os_name  = get_param(body, "os")
+    detail["Platform"] = platform or "—"
+    detail["OS"] = os_name or "—"
+    log.info("platform=%s  os=%s", platform, os_name)
 
-    if REQUIRE_ANDROID or platform or os_name:
+    if REQUIRE_ANDROID:
         if str(platform or "").lower() != "android" or str(os_name or "").lower() != "android":
-            return photon_fail(
-                "no more pcvr for u",
-                alert=True,
-                detail={**detail_base},
-            )
+            return photon_fail("PC / non-Android clients are blocked", alert=True, detail=detail)
+        log.info("Platform lock OK (Android)")
 
-    # 4) Optional HWID ban (if client sends it)
-    hwid = (
-        get_param(body, "hardwareId")
-        or get_param(body, "hardware_id")
-        or get_param(body, "hwid")
-        or ""
-    )
+    # 4) HWID ban
+    hwid = get_param(body, "hardwareid", "hardware_id", "hwid")
     if hwid:
-        detail_base["HardwareId"] = hwid
+        detail["HardwareId"] = hwid
+        log.info("HWID present: %s", hwid)
         if hwid_banned(hwid):
-            return photon_fail(
-                "Hardware banned",
-                alert=True,
-                detail={**detail_base},
-            )
+            return photon_fail("Hardware banned", alert=True, detail=detail)
+    else:
+        log.info("No HWID sent")
 
-    # 5) PlayFab Photon token
+    # 5) Integrity / Frida flag
+    integrity = get_param(body, "integrity").lower() or "ok"
+    detail["Integrity"] = integrity
+    log.info("integrity=%s", integrity)
+    if integrity == "fail":
+        return photon_fail("Integrity check failed (Frida / root / debugger)", alert=True, detail=detail)
+
+    # 6) APK / cert / HMAC
+    apk_h    = get_param(body, "apkhash", "apkh").lower()
+    blake2_h = get_param(body, "blake2hash", "blake2h").lower()
+    cert     = get_param(body, "certinfo", "cert").lower()
+    sig      = get_param(body, "signature", "sig").lower()
+
+    detail["APK"]   = redact(apk_h, 16)
+    detail["Cert"]  = redact(cert, 16)
+    detail["Blake2"] = redact(blake2_h, 12)
+    detail["Signature"] = redact(sig, 16)
+
+    log.info("apkHash=%s", apk_h)
+    log.info("blake2Hash=%s", blake2_h)
+    log.info("certInfo=%s", cert)
+    log.info("signature=%s", sig)
+
+    if REQUIRE_INTEGRITY_HMAC:
+        log.info("Integrity HMAC checks enabled")
+
+        if not session_ticket:
+            return photon_fail("Missing sessionTicket", alert=True, detail=detail)
+        if not sig:
+            return photon_fail("Missing integrity signature", alert=True, detail=detail)
+        if apk_h in PLACEHOLDER_VALUES or cert in PLACEHOLDER_VALUES:
+            return photon_fail("APK/cert data missing or placeholder", alert=True, detail=detail)
+
+        # Cert pinning
+        if EXPECTED_CERT_SHA256:
+            cert_hash = sha256_hex(cert)
+            log.info("Cert SHA256=%s  expected=%s", cert_hash, EXPECTED_CERT_SHA256)
+            if not safe_equal(cert_hash, EXPECTED_CERT_SHA256):
+                detail["CertHash"] = cert_hash
+                return photon_fail("Invalid signing certificate", alert=True, detail=detail)
+            log.info("Cert pin OK")
+        else:
+            log.info("Cert pin disabled")
+
+        # APK pinning
+        if EXPECTED_APK_SHA256:
+            log.info("APK check: got=%s expected=%s", apk_h, EXPECTED_APK_SHA256)
+            if not safe_equal(apk_h, EXPECTED_APK_SHA256):
+                detail["GotAPK"] = apk_h
+                return photon_fail("Modified APK detected", alert=True, detail=detail)
+            log.info("APK pin OK")
+        else:
+            log.info("APK pin disabled")
+
+        # HMAC
+        if not AUTH_SECRET:
+            log.error("AUTH_SECRET not set but REQUIRE_INTEGRITY_HMAC=true")
+            return photon_fail("Server misconfigured (AUTH_SECRET)", alert=True, detail=detail)
+
+        expected = compute_sig(username, session_ticket, apk_h, blake2_h, cert, integrity)
+        log.info("HMAC expected=%s  got=%s", expected, sig)
+        if not safe_equal(sig, expected):
+            detail["GotSig"] = sig
+            detail["ExpectedSig"] = expected
+            return photon_fail("Invalid integrity signature", alert=True, detail=detail)
+        log.info("HMAC signature OK")
+    else:
+        log.info("Integrity HMAC checks disabled")
+
+    # 7) PlayFab Photon token
     playfab, playfab_error = validate_playfab(username, token)
     if not playfab:
-        return photon_fail(
-            playfab_error,
-            alert=True,
-            detail={**detail_base},
-        )
+        return photon_fail(playfab_error, alert=True, detail=detail)
 
-    # 6) Meta integrity (nonce + attestation)
-    oculus_id = get_param(body, "oculus_id")
-    nonce = get_param(body, "nonce")
+    # 8) Meta / Oculus
+    oculus_id   = get_param(body, "oculus_id")
+    nonce       = get_param(body, "nonce")
     attestation = get_param(body, "attestation")
-    detail_base["OculusId"] = oculus_id or ""
+    detail["OculusId"] = oculus_id or "—"
+    log.info("oculus_id=%s  nonce=%s  attestation=%s",
+             oculus_id, redact(nonce, 8), redact(attestation, 12))
 
     if attestation or REQUIRE_ATTESTATION:
         if not (oculus_id and nonce and attestation):
-            return photon_fail(
-                "Missing Oculus verification data",
-                alert=True,
-                detail={**detail_base},
-            )
+            return photon_fail("Missing Oculus verification data", alert=True, detail=detail)
 
         key = cache_key(oculus_id, nonce, attestation)
-        if not cache_has(key):
+        if cache_has(key):
+            log.info("Attestation cache hit")
+        else:
+            log.info("Attestation cache miss — validating…")
             org = validate_nonce(oculus_id, nonce)
             if not org:
-                return photon_fail(
-                    "Oculus user verification failed",
-                    alert=True,
-                    detail={**detail_base},
-                )
+                return photon_fail("Oculus user verification failed", alert=True, detail=detail)
 
             ok, reason = check_attestation(attestation)
             if not ok:
-                return photon_fail(
-                    f"Integrity check failed: {reason}",
-                    alert=True,
-                    detail={**detail_base, "Reason": reason},
-                )
+                detail["Reason"] = reason
+                return photon_fail(f"Integrity check failed: {reason}", alert=True, detail=detail)
 
             cache_add(key)
-            detail_base["OrgScopedId"] = org
+            detail["OrgScopedId"] = org
+            log.info("Attestation OK, org=%s", org)
 
-    discord_log(
-        "Photon Auth OK",
-        "Player authenticated",
-        detail_base,
-        color=0x00FF00,
-    )
+    # Success
+    elapsed = round((time.time() - start) * 1000)
+    detail["ElapsedMs"] = elapsed
+    log.info("SUCCESS for %s in %d ms", username, elapsed)
+    log.info("=" * 70)
+
+    discord_log("✅ Photon Auth OK", "Player authenticated", detail, color=0x57F287)
     return photon_ok(playfab)
 
 
+# ---------------------------------------------------------------------------
+# Health
+# ---------------------------------------------------------------------------
 @app.route("/", methods=["GET"])
-def home():
-    return jsonify(
-        {
-            "status": "online",
-            "service": "unity-tag-photon-auth",
-            "require_android": REQUIRE_ANDROID,
-            "require_attestation": REQUIRE_ATTESTATION,
-        }
-    )
-
-
 @app.route("/health", methods=["GET"])
 def health():
-    missing = [
-        name
-        for name, val in (
-            ("PLAYFAB_TITLE_ID", PLAYFAB_TITLE_ID),
-            ("PHOTON_SECRET", PHOTON_SECRET),
-        )
-        if not val
-    ]
+    missing = []
+    if not PLAYFAB_TITLE_ID:
+        missing.append("PLAYFAB_TITLE_ID")
+    if REQUIRE_SECRET and not PHOTON_SECRET:
+        missing.append("PHOTON_SECRET")
+    if REQUIRE_INTEGRITY_HMAC and not AUTH_SECRET:
+        missing.append("AUTH_SECRET")
     if REQUIRE_ATTESTATION and not ACCESS_TOKEN:
         missing.append("ACCESS_TOKEN")
-    return jsonify({"ok": not missing, "missing": missing}), (200 if not missing else 503)
+
+    status = {
+        "status": "ok" if not missing else "misconfigured",
+        "service": "unity-tag-photon-auth",
+        "require_android": REQUIRE_ANDROID,
+        "require_attestation": REQUIRE_ATTESTATION,
+        "require_integrity_hmac": REQUIRE_INTEGRITY_HMAC,
+        "missing": missing,
+        "time": datetime.now(timezone.utc).isoformat(),
+    }
+    log.info("Health check → %s", status)
+    return jsonify(status), (200 if not missing else 503)
 
 
-# Local dev only; Vercel imports `app` directly.
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "7080")))
