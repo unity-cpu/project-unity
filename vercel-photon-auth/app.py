@@ -27,7 +27,7 @@ from flask import Flask, jsonify, request
 # Logging
 # ---------------------------------------------------------------------------
 logging.basicConfig(
-    level=logging.DEBUG,
+    level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 log = logging.getLogger("photon-auth")
@@ -82,7 +82,10 @@ EXPECTED_APK_SHA256    = os.environ.get("EXPECTED_APK_SHA256", "").lower()
 VALID_PACKAGE          = os.environ.get("VALID_PACKAGE", "com.UnityTag")
 
 REQUIRE_ANDROID        = env_bool("REQUIRE_ANDROID", True)
-REQUIRE_ATTESTATION    = env_bool("REQUIRE_ATTESTATION", False)
+REQUIRE_ATTESTATION    = env_bool("REQUIRE_ATTESTATION", True)   # fail closed
+REQUIRE_SECRET         = env_bool("REQUIRE_SECRET", True)        # secret must be present, not just correct
+META_APP_ID            = os.environ.get("META_APP_ID", "1379482098588379")
+CHALLENGE_TTL          = env_int("CHALLENGE_TTL", 120)           # seconds a challenge nonce lives
 REQUIRE_INTEGRITY_HMAC = env_bool("REQUIRE_INTEGRITY_HMAC", False)  # OFF by default until Photon sends the data
 VERBOSE_CLIENT_ERRORS  = env_bool("VERBOSE_CLIENT_ERRORS", True)
 
@@ -104,8 +107,18 @@ META_TIMEOUT           = 8
 PLAYFAB_ID_RE          = re.compile(r"^[A-F0-9]{16}$", re.I)
 PLACEHOLDER_VALUES     = {"", "editor", "none", "null"}
 
+SENSITIVE_KEYS = {"token", "photontoken", "sessionticket", "ticket", "secret",
+                  "attestation", "signature", "nonce", "challenge_nonce"}
+
+
+def redact_dict(d: Any) -> Any:
+    if not isinstance(d, dict):
+        return d
+    return {k: (redact(str(v), 6) if str(k).lower() in SENSITIVE_KEYS else v) for k, v in d.items()}
+
+
 META_FIELDS = {
-    "oculus_id", "nonce", "attestation",
+    "oculus_id", "nonce", "challenge_nonce", "attestation",
     "hardwareid", "hardware_id", "hwid",
     "integrity", "signature", "apkhash", "blake2hash", "certinfo",
     "sessionticket", "platform", "os", "secret", "package",
@@ -188,9 +201,11 @@ def rate_limited(ip: str) -> bool:
 
 
 def client_ip() -> str:
-    xff = request.headers.get("X-Forwarded-For", "")
-    if xff:
-        return xff.split(",")[0].strip()
+    # Vercel sets these itself; the first X-Forwarded-For entry is client-controlled.
+    for h in ("X-Vercel-Forwarded-For", "X-Real-IP"):
+        v = request.headers.get(h, "").strip()
+        if v:
+            return v.split(",")[0].strip()
     return request.remote_addr or "unknown"
 
 
@@ -248,6 +263,51 @@ def cache_add(key: str) -> None:
 
 
 cache_init()
+
+
+# ---------------------------------------------------------------------------
+# Single-use challenge nonces (needs Redis in production: serverless
+# instances do not share /tmp or memory)
+# ---------------------------------------------------------------------------
+def _redis_ok() -> bool:
+    return bool(REDIS_URL and REDIS_TOKEN)
+
+
+def challenge_issue(nonce: str) -> bool:
+    try:
+        if _redis_ok():
+            r = requests.post(f"{REDIS_URL}/set/challenge:{nonce}/1?EX={CHALLENGE_TTL}",
+                              headers={"Authorization": f"Bearer {REDIS_TOKEN}"}, timeout=5)
+            return r.ok and r.json().get("result") == "OK"
+        with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS challenges (nonce TEXT PRIMARY KEY, expires REAL)")
+            db.execute("DELETE FROM challenges WHERE expires < ?", (time.time(),))
+            db.execute("INSERT INTO challenges (nonce, expires) VALUES (?, ?)",
+                       (nonce, time.time() + CHALLENGE_TTL))
+            db.commit()
+        return True
+    except Exception as e:
+        log.warning("Challenge issue failed: %s", e)
+        return False
+
+
+def challenge_consume(nonce: str) -> bool:
+    """Atomically delete the nonce. True only for the one caller that removed it."""
+    if not re.fullmatch(r"[0-9a-f]{64}", nonce or ""):
+        return False
+    try:
+        if _redis_ok():
+            r = requests.post(f"{REDIS_URL}/del/challenge:{nonce}",
+                              headers={"Authorization": f"Bearer {REDIS_TOKEN}"}, timeout=5)
+            return r.ok and r.json().get("result") == 1
+        with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
+            cur = db.execute("DELETE FROM challenges WHERE nonce = ? AND expires > ?",
+                             (nonce, time.time()))
+            db.commit()
+            return cur.rowcount == 1
+    except Exception as e:
+        log.warning("Challenge consume failed: %s", e)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +494,59 @@ def check_attestation(token: str) -> Tuple[bool, str]:
     return True, ""
 
 
+def _b64url_json(part: str) -> Optional[dict]:
+    try:
+        part += "=" * (-len(part) % 4)
+        v = json.loads(base64.urlsafe_b64decode(part.encode()))
+        return v if isinstance(v, dict) else None
+    except Exception:
+        return None
+
+
+def _find_key(obj: Any, key: str) -> Optional[Any]:
+    """Depth-first search, so this works whatever the claim nesting is."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).lower() == key:
+                return v
+        for v in obj.values():
+            found = _find_key(v, key)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _find_key(v, key)
+            if found is not None:
+                return found
+    return None
+
+
+def check_attestation_claims(token: str, challenge: str) -> Tuple[bool, str]:
+    """Bind the (already Meta-verified) token to OUR challenge nonce and app.
+
+    Assumes a JWT-style token. Claim names are searched by key; confirm them
+    against a real token from an Alpha build (see the INFO log line below).
+    """
+    parts = token.split(".")
+    payload = _b64url_json(parts[1]) if len(parts) == 3 else None
+    if payload is None:
+        return False, "Attestation token not decodable"
+
+    log.info("Attestation claim keys: %s", sorted(payload.keys()))
+
+    tok_nonce = _find_key(payload, "nonce")
+    if tok_nonce is None or not hmac.compare_digest(str(tok_nonce), challenge):
+        return False, "Attestation nonce mismatch"
+
+    tok_app = _find_key(payload, "app_id")
+    if tok_app is not None and str(tok_app) != META_APP_ID:
+        return False, "Attestation app id mismatch"
+
+    # Add your minimum app/device state checks here once you have seen real
+    # claim values, e.g. _find_key(payload, "app_state") / "device_state".
+    return True, ""
+
+
 # ---------------------------------------------------------------------------
 # Response helpers
 # ---------------------------------------------------------------------------
@@ -456,6 +569,16 @@ def photon_fail(message: str, alert: bool = False, detail: Optional[dict] = None
 # ---------------------------------------------------------------------------
 # Main auth pipeline
 # ---------------------------------------------------------------------------
+@app.route("/attest/nonce", methods=["GET", "POST"])
+def attest_nonce():
+    if rate_limited("nonce:" + client_ip()):
+        return jsonify({"error": "rate limited"}), 429
+    nonce = os.urandom(32).hex()
+    if not challenge_issue(nonce):
+        return jsonify({"error": "unavailable"}), 503
+    return jsonify({"challenge_nonce": nonce}), 200
+
+
 @app.route("/photon/authenticate", methods=["GET", "POST"])
 @app.route("/api/auth", methods=["GET", "POST"])
 def photon_authenticate():
@@ -464,18 +587,11 @@ def photon_authenticate():
 
     log.info("=" * 70)
     log.info("NEW AUTH REQUEST from %s  method=%s", ip, request.method)
-    log.info("Headers: %s", dict(request.headers))
-    log.info("Query args: %s", dict(request.args))
+    log.info("Query args (redacted): %s", redact_dict(request.args.to_dict()))
 
     body = get_body()
     if body:
-        safe_body = {}
-        for k, v in body.items():
-            if k in ("token", "sessionticket", "secret", "attestation", "signature"):
-                safe_body[k] = redact(str(v), 12)
-            else:
-                safe_body[k] = v
-        log.info("Body (redacted): %s", json.dumps(safe_body, indent=2, default=str))
+        log.info("Body (redacted): %s", json.dumps(redact_dict(body), indent=2, default=str))
     else:
         log.info("No JSON body")
 
@@ -490,7 +606,7 @@ def photon_authenticate():
         {
             **detail,
             "Body keys": list(body.keys()) if body else "none",
-            "Query": dict(request.args),
+            "Query": redact_dict(request.args.to_dict()),
         },
         color=0x5865F2,
     )
@@ -502,9 +618,11 @@ def photon_authenticate():
     if PHOTON_SECRET:
         supplied = get_param(body, "secret")
         log.info("Secret check: supplied=%s", redact(supplied, 6))
-        if supplied and not hmac.compare_digest(str(supplied), PHOTON_SECRET):
+        if (REQUIRE_SECRET and not supplied) or (
+            supplied and not hmac.compare_digest(str(supplied), PHOTON_SECRET)
+        ):
             return photon_fail("Forbidden (bad secret)", alert=True, detail=detail)
-        log.info("Secret OK (or not sent)")
+        log.info("Secret OK")
 
     # 2) Core credentials
     username       = get_param(body, "username", "userid", "playfabid")
@@ -600,28 +718,32 @@ def photon_authenticate():
     oculus_id   = get_param(body, "oculus_id")
     nonce       = get_param(body, "nonce")
     attestation = get_param(body, "attestation")
+    challenge   = get_param(body, "challenge_nonce")
     detail["OculusId"] = oculus_id or "—"
 
-    if attestation or REQUIRE_ATTESTATION:
-        if not (oculus_id and nonce and attestation):
-            if REQUIRE_ATTESTATION:
-                return photon_fail("Missing Oculus verification data", alert=True, detail=detail)
-            log.info("Oculus data incomplete – skipping")
-        else:
-            key = cache_key(oculus_id, nonce, attestation)
-            if not cache_has(key):
-                org = validate_nonce(oculus_id, nonce)
-                if not org:
-                    return photon_fail("Oculus user verification failed", alert=True, detail=detail)
+    # Every connect must carry fresh Meta proof. There is deliberately no
+    # "verified before" cache: a cache hit would let a captured request replay.
+    if REQUIRE_ATTESTATION or attestation:
+        if not (oculus_id and nonce and attestation and challenge):
+            return photon_fail("Missing Oculus verification data", alert=True, detail=detail)
 
-                ok, reason = check_attestation(attestation)
-                if not ok:
-                    detail["Reason"] = reason
-                    return photon_fail(f"Integrity check failed: {reason}", alert=True, detail=detail)
+        # Burn the challenge first so a failed attempt can't be retried.
+        if not challenge_consume(challenge):
+            return photon_fail("Challenge nonce invalid, expired or reused", alert=True, detail=detail)
 
-                cache_add(key)
-                detail["OrgScopedId"] = org
-                log.info("Attestation OK")
+        org = validate_nonce(oculus_id, nonce)
+        if not org:
+            return photon_fail("Oculus user verification failed", alert=True, detail=detail)
+
+        ok, reason = check_attestation(attestation)
+        if ok:
+            ok, reason = check_attestation_claims(attestation, challenge)
+        if not ok:
+            detail["Reason"] = reason
+            return photon_fail(f"Integrity check failed: {reason}", alert=True, detail=detail)
+
+        detail["OrgScopedId"] = org
+        log.info("Attestation OK")
 
     # Success
     elapsed = round((time.time() - start) * 1000)
