@@ -3,6 +3,12 @@ Unity Tag — Photon Custom Authentication
 Relaxed version: does not require sessionTicket / apkHash / cert / signature
 because Photon is currently not forwarding those fields.
 Full verbose logging.
+
+Changes vs previous:
+  - oculus_id / org_scoped_id stripped before forwarding to PlayFab
+  - Local JWT signature verification (python-jose + Meta JWKS) as defense-in-depth
+  - Redis misconfiguration warning at startup
+  - Removed dead cache_has / cache_add / cache_init / CACHE_SECONDS
 """
 
 from __future__ import annotations
@@ -22,6 +28,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from flask import Flask, jsonify, request
+
+# === CHANGE 1: local JWT verification imports (graceful if missing) ===
+try:
+    from jose import jwt as jose_jwt
+    from jose import jwk as jose_jwk
+    _JOSE_AVAILABLE = True
+except Exception:  # pragma: no cover
+    _JOSE_AVAILABLE = False
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -64,10 +78,10 @@ def redact(value: str, keep: int = 8) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Config (matches your existing Vercel env vars)
+# Config
 # ---------------------------------------------------------------------------
 PHOTON_SECRET          = os.environ.get("PHOTON_SECRET", "")
-TOKEN_SECRET           = os.environ.get("TOKEN_SECRET", "")          # HMAC key (optional for now)
+TOKEN_SECRET           = os.environ.get("TOKEN_SECRET", "")
 PLAYFAB_TITLE_ID       = os.environ.get("PLAYFAB_TITLE_ID", "")
 PLAYFAB_SECRET_KEY     = os.environ.get("PLAYFAB_SECRET_KEY", "")
 ACCESS_TOKEN           = os.environ.get("ACCESS_TOKEN", "")
@@ -82,11 +96,11 @@ EXPECTED_APK_SHA256    = os.environ.get("EXPECTED_APK_SHA256", "").lower()
 VALID_PACKAGE          = os.environ.get("VALID_PACKAGE", "com.UnityTag")
 
 REQUIRE_ANDROID        = env_bool("REQUIRE_ANDROID", True)
-REQUIRE_ATTESTATION    = env_bool("REQUIRE_ATTESTATION", True)   # fail closed
-REQUIRE_SECRET         = env_bool("REQUIRE_SECRET", True)        # secret must be present, not just correct
+REQUIRE_ATTESTATION    = env_bool("REQUIRE_ATTESTATION", True)
+REQUIRE_SECRET         = env_bool("REQUIRE_SECRET", True)
 META_APP_ID            = os.environ.get("META_APP_ID", "1379482098588379")
-CHALLENGE_TTL          = env_int("CHALLENGE_TTL", 120)           # seconds a challenge nonce lives
-REQUIRE_INTEGRITY_HMAC = env_bool("REQUIRE_INTEGRITY_HMAC", False)  # OFF by default until Photon sends the data
+CHALLENGE_TTL          = env_int("CHALLENGE_TTL", 120)
+REQUIRE_INTEGRITY_HMAC = env_bool("REQUIRE_INTEGRITY_HMAC", False)
 VERBOSE_CLIENT_ERRORS  = env_bool("VERBOSE_CLIENT_ERRORS", True)
 
 WEBHOOK_LOGS           = os.environ.get("WEBHOOK_LOGS", "")
@@ -99,7 +113,6 @@ RATE_LIMIT_WINDOW      = env_int("RATE_LIMIT_WINDOW", 60)
 REDIS_URL              = os.environ.get("UPSTASH_REDIS_REST_URL", "")
 REDIS_TOKEN            = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
 DB_PATH                = "/tmp/photon_auth_cache.db"
-CACHE_SECONDS          = 3600
 
 PLAYFAB_TIMEOUT        = 8
 META_TIMEOUT           = 8
@@ -117,8 +130,10 @@ def redact_dict(d: Any) -> Any:
     return {k: (redact(str(v), 6) if str(k).lower() in SENSITIVE_KEYS else v) for k, v in d.items()}
 
 
+# === CHANGE 2: oculus_id and org_scoped_id stripped before PlayFab forward ===
 META_FIELDS = {
-    "oculus_id", "nonce", "challenge_nonce", "attestation",
+    "oculus_id", "org_scoped_id",
+    "nonce", "challenge_nonce", "attestation",
     "hardwareid", "hardware_id", "hwid",
     "integrity", "signature", "apkhash", "blake2hash", "certinfo",
     "sessionticket", "platform", "os", "secret", "package",
@@ -201,7 +216,6 @@ def rate_limited(ip: str) -> bool:
 
 
 def client_ip() -> str:
-    # Vercel sets these itself; the first X-Forwarded-For entry is client-controlled.
     for h in ("X-Vercel-Forwarded-For", "X-Real-IP"):
         v = request.headers.get(h, "").strip()
         if v:
@@ -210,67 +224,27 @@ def client_ip() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Cache
-# ---------------------------------------------------------------------------
-def cache_init() -> None:
-    if REDIS_URL and REDIS_TOKEN:
-        return
-    try:
-        with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS verified (key TEXT PRIMARY KEY, expires REAL)")
-            db.commit()
-    except Exception as e:
-        log.warning("Cache init failed: %s", e)
-
-
-def cache_key(oculus_id: str, nonce: str, attestation: str) -> str:
-    return hashlib.sha256(f"{oculus_id}|{nonce}|{attestation}".encode()).hexdigest()
-
-
-def cache_has(key: str) -> bool:
-    if REDIS_URL and REDIS_TOKEN:
-        try:
-            r = requests.get(f"{REDIS_URL}/get/verified:{key}",
-                             headers={"Authorization": f"Bearer {REDIS_TOKEN}"}, timeout=5)
-            return r.json().get("result") is not None
-        except Exception:
-            return False
-    try:
-        with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
-            row = db.execute("SELECT expires FROM verified WHERE key = ?", (key,)).fetchone()
-        return bool(row and row[0] > time.time())
-    except Exception:
-        return False
-
-
-def cache_add(key: str) -> None:
-    if REDIS_URL and REDIS_TOKEN:
-        try:
-            requests.post(f"{REDIS_URL}/set/verified:{key}/1?EX={CACHE_SECONDS}",
-                          headers={"Authorization": f"Bearer {REDIS_TOKEN}"}, timeout=5)
-        except Exception as e:
-            log.warning("Cache write failed: %s", e)
-        return
-    try:
-        with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
-            now = time.time()
-            db.execute("DELETE FROM verified WHERE expires < ?", (now,))
-            db.execute("INSERT OR REPLACE INTO verified (key, expires) VALUES (?, ?)",
-                       (key, now + CACHE_SECONDS))
-            db.commit()
-    except Exception as e:
-        log.warning("Cache write failed: %s", e)
-
-
-cache_init()
-
-
-# ---------------------------------------------------------------------------
-# Single-use challenge nonces (needs Redis in production: serverless
-# instances do not share /tmp or memory)
+# Single-use challenge nonces
 # ---------------------------------------------------------------------------
 def _redis_ok() -> bool:
     return bool(REDIS_URL and REDIS_TOKEN)
+
+
+# === CHANGE 3: loud warning when Redis not configured on serverless ===
+if not _redis_ok():
+    log.warning(
+        "UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN not set. "
+        "Challenge nonces will live in per-instance /tmp and will NOT survive "
+        "across Vercel instances. Every auth attempt that lands on a different "
+        "instance than /attest/nonce will fail with 'Challenge nonce invalid'. "
+        "Set both env vars before going live."
+    )
+if not _JOSE_AVAILABLE:
+    log.warning(
+        "python-jose not installed — local JWT signature verification disabled. "
+        "Remote verification (platform_integrity/verify) still runs. "
+        "Install with: pip install 'python-jose[cryptography]'"
+    )
 
 
 def challenge_issue(nonce: str) -> bool:
@@ -292,7 +266,6 @@ def challenge_issue(nonce: str) -> bool:
 
 
 def challenge_consume(nonce: str) -> bool:
-    """Atomically delete the nonce. True only for the one caller that removed it."""
     if not re.fullmatch(r"[0-9a-f]{64}", nonce or ""):
         return False
     try:
@@ -504,7 +477,6 @@ def _b64url_json(part: str) -> Optional[dict]:
 
 
 def _find_key(obj: Any, key: str) -> Optional[Any]:
-    """Depth-first search, so this works whatever the claim nesting is."""
     if isinstance(obj, dict):
         for k, v in obj.items():
             if str(k).lower() == key:
@@ -521,12 +493,84 @@ def _find_key(obj: Any, key: str) -> Optional[Any]:
     return None
 
 
-def check_attestation_claims(token: str, challenge: str) -> Tuple[bool, str]:
-    """Bind the (already Meta-verified) token to OUR challenge nonce and app.
+# === CHANGE 4: local JWT signature verification against Meta JWKS ===
+_META_JWKS_URL = "https://graph.oculus.com/.well-known/jwks.json"
+_meta_jwks_cache: Dict[str, Any] = {"keys": None, "fetched": 0.0}
 
-    Assumes a JWT-style token. Claim names are searched by key; confirm them
-    against a real token from an Alpha build (see the INFO log line below).
+
+def _get_meta_jwks() -> Optional[dict]:
+    now = time.time()
+    if _meta_jwks_cache["keys"] is not None and now - _meta_jwks_cache["fetched"] < 3600:
+        return _meta_jwks_cache["keys"]
+    try:
+        r = requests.get(_META_JWKS_URL, timeout=6)
+        r.raise_for_status()
+        jwks = r.json()
+        if not isinstance(jwks, dict) or "keys" not in jwks:
+            return None
+        _meta_jwks_cache["keys"] = jwks
+        _meta_jwks_cache["fetched"] = now
+        return jwks
+    except Exception as e:
+        log.warning("JWKS fetch failed: %s", e)
+        return _meta_jwks_cache["keys"]  # stale cache if available
+
+
+def verify_attestation_jwt_local(token: str) -> bool:
     """
+    Verify the attestation JWT signature against Meta's published JWKS.
+
+    Fallback policy (deliberate):
+      - python-jose not installed        -> True  (rely on platform_integrity/verify)
+      - JWKS unreachable, no cache       -> True  (rely on platform_integrity/verify)
+      - JWT is not 3-part                -> True  (some tokens are opaque; Meta already verified it)
+      - kid not found in JWKS            -> False (real signal)
+      - Signature verification fails     -> False (real signal)
+    """
+    if not _JOSE_AVAILABLE:
+        return True
+    parts = token.split(".")
+    if len(parts) != 3:
+        return True
+    try:
+        headers = jose_jwt.get_unverified_header(token)
+        kid = headers.get("kid")
+        alg = headers.get("alg", "RS256")
+        if alg != "RS256":
+            log.warning("[attest] unexpected JWT alg %s", alg)
+            return False
+
+        jwks = _get_meta_jwks()
+        if jwks is None:
+            # JWKS down and no stale cache: fall back to remote verify
+            return True
+
+        key = None
+        for k in jwks.get("keys", []):
+            if kid is None or k.get("kid") == kid:
+                try:
+                    key = jose_jwk.construct(k)
+                    break
+                except Exception:
+                    continue
+
+        if key is None:
+            log.warning("[attest] no matching JWKS key for kid=%s", kid)
+            return False
+
+        jose_jwt.decode(token, key, algorithms=["RS256"], options={"verify_aud": False})
+        return True
+    except Exception as e:
+        log.warning("[attest] local JWT verify failed: %s", e)
+        return False
+
+
+def check_attestation_claims(token: str, challenge: str) -> Tuple[bool, str]:
+    """Bind the (already Meta-verified) token to OUR challenge nonce and app."""
+    # === CHANGE 5: local signature verification before trusting claims ===
+    if not verify_attestation_jwt_local(token):
+        return False, "Attestation JWT signature invalid"
+
     parts = token.split(".")
     payload = _b64url_json(parts[1]) if len(parts) == 3 else None
     if payload is None:
@@ -542,8 +586,6 @@ def check_attestation_claims(token: str, challenge: str) -> Tuple[bool, str]:
     if tok_app is not None and str(tok_app) != META_APP_ID:
         return False, "Attestation app id mismatch"
 
-    # Add your minimum app/device state checks here once you have seen real
-    # claim values, e.g. _find_key(payload, "app_state") / "device_state".
     return True, ""
 
 
@@ -663,7 +705,7 @@ def photon_authenticate():
     else:
         log.info("No HWID sent")
 
-    # 5) Integrity flag (this one *is* arriving)
+    # 5) Integrity flag
     integrity = get_param(body, "integrity").lower() or "ok"
     detail["Integrity"] = integrity
     log.info("integrity=%s", integrity)
@@ -684,24 +726,20 @@ def photon_authenticate():
     log.info("apkHash=%s  certInfo=%s  signature=%s  sessionTicket=%s",
              bool(apk_h), bool(cert), bool(sig), bool(session_ticket))
 
-    # Strict HMAC / pin checks are OFF by default because Photon does not send the data
     if REQUIRE_INTEGRITY_HMAC and TOKEN_SECRET:
         log.info("Strict integrity HMAC is enabled")
         if not sig or not apk_h or not cert:
             log.warning("Strict mode on but data missing – allowing for now")
         else:
-            # Cert pin
             if CERT_DIGESTS:
                 cert_hash = sha256_hex(cert)
                 if cert_hash not in CERT_DIGESTS:
                     detail["CertHash"] = cert_hash
                     return photon_fail("Invalid signing certificate", alert=True, detail=detail)
 
-            # APK pin
             if EXPECTED_APK_SHA256 and not safe_equal(apk_h, EXPECTED_APK_SHA256):
                 return photon_fail("Modified APK detected", alert=True, detail=detail)
 
-            # HMAC
             expected = compute_sig(username, session_ticket, apk_h, blake2_h, cert, integrity)
             if not safe_equal(sig, expected):
                 return photon_fail("Invalid integrity signature", alert=True, detail=detail)
@@ -714,20 +752,19 @@ def photon_authenticate():
     if not playfab:
         return photon_fail(playfab_error, alert=True, detail=detail)
 
-    # 8) Meta / Oculus (optional)
+    # 8) Meta / Oculus
     oculus_id   = get_param(body, "oculus_id")
     nonce       = get_param(body, "nonce")
     attestation = get_param(body, "attestation")
     challenge   = get_param(body, "challenge_nonce")
     detail["OculusId"] = oculus_id or "—"
 
-    # Every connect must carry fresh Meta proof. There is deliberately no
-    # "verified before" cache: a cache hit would let a captured request replay.
     if REQUIRE_ATTESTATION or attestation:
         if not (oculus_id and nonce and attestation and challenge):
             return photon_fail("Missing Oculus verification data", alert=True, detail=detail)
 
-        # Burn the challenge first so a failed attempt can't be retried.
+        # Burn the challenge first so a failed attempt can't be retried
+        # (the client is expected to fetch a fresh nonce on retry).
         if not challenge_consume(challenge):
             return photon_fail("Challenge nonce invalid, expired or reused", alert=True, detail=detail)
 
@@ -745,7 +782,6 @@ def photon_authenticate():
         detail["OrgScopedId"] = org
         log.info("Attestation OK")
 
-    # Success
     elapsed = round((time.time() - start) * 1000)
     detail["ElapsedMs"] = elapsed
     log.info("SUCCESS for %s in %d ms", username, elapsed)
@@ -767,6 +803,10 @@ def health():
         missing.append("PLAYFAB_TITLE_ID")
     if not PHOTON_SECRET:
         missing.append("PHOTON_SECRET")
+    if not ACCESS_TOKEN:
+        missing.append("ACCESS_TOKEN")
+    if not _redis_ok():
+        missing.append("UPSTASH_REDIS_REST_URL/TOKEN")
 
     status = {
         "status": "ok" if not missing else "misconfigured",
@@ -774,6 +814,8 @@ def health():
         "require_android": REQUIRE_ANDROID,
         "require_attestation": REQUIRE_ATTESTATION,
         "require_integrity_hmac": REQUIRE_INTEGRITY_HMAC,
+        "jose_available": _JOSE_AVAILABLE,
+        "redis_configured": _redis_ok(),
         "missing": missing,
         "time": datetime.now(timezone.utc).isoformat(),
     }
