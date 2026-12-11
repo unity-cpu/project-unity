@@ -1,26 +1,22 @@
 """
 Unity Tag — Photon Custom Authentication
-Photon → PlayFab token validation only.
-No Meta / Oculus attestation path.
+Relaxed version: does not require sessionTicket / apkHash / cert / signature
+because Photon is currently not forwarding those fields.
 Full verbose logging.
-
-Changes vs previous:
-  - Removed all Meta attestation: /attest/nonce endpoint, challenge nonces,
-    oculus_id / org_scoped_id validation, platform_integrity/verify call,
-    local JWKS signature check, python-jose dependency, Redis challenge store
-  - oculus_id / org_scoped_id stripped before forwarding to PlayFab
-  - Removed dead cache_has / cache_add / cache_init / CACHE_SECONDS
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import logging
 import os
 import re
+import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -31,7 +27,7 @@ from flask import Flask, jsonify, request
 # Logging
 # ---------------------------------------------------------------------------
 logging.basicConfig(
-    level=logging.INFO,
+    level=logging.DEBUG,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 log = logging.getLogger("photon-auth")
@@ -68,12 +64,13 @@ def redact(value: str, keep: int = 8) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Config
+# Config (matches your existing Vercel env vars)
 # ---------------------------------------------------------------------------
 PHOTON_SECRET          = os.environ.get("PHOTON_SECRET", "")
-TOKEN_SECRET           = os.environ.get("TOKEN_SECRET", "")
+TOKEN_SECRET           = os.environ.get("TOKEN_SECRET", "")          # HMAC key (optional for now)
 PLAYFAB_TITLE_ID       = os.environ.get("PLAYFAB_TITLE_ID", "")
 PLAYFAB_SECRET_KEY     = os.environ.get("PLAYFAB_SECRET_KEY", "")
+ACCESS_TOKEN           = os.environ.get("ACCESS_TOKEN", "")
 
 CERT_DIGESTS = {
     c.strip().lower()
@@ -85,8 +82,8 @@ EXPECTED_APK_SHA256    = os.environ.get("EXPECTED_APK_SHA256", "").lower()
 VALID_PACKAGE          = os.environ.get("VALID_PACKAGE", "com.UnityTag")
 
 REQUIRE_ANDROID        = env_bool("REQUIRE_ANDROID", True)
-REQUIRE_SECRET         = env_bool("REQUIRE_SECRET", True)
-REQUIRE_INTEGRITY_HMAC = env_bool("REQUIRE_INTEGRITY_HMAC", False)
+REQUIRE_ATTESTATION    = env_bool("REQUIRE_ATTESTATION", False)
+REQUIRE_INTEGRITY_HMAC = env_bool("REQUIRE_INTEGRITY_HMAC", False)  # OFF by default until Photon sends the data
 VERBOSE_CLIENT_ERRORS  = env_bool("VERBOSE_CLIENT_ERRORS", True)
 
 WEBHOOK_LOGS           = os.environ.get("WEBHOOK_LOGS", "")
@@ -96,26 +93,19 @@ WEBHOOK_PHOTON         = os.environ.get("WEBHOOK_PHOTON", "")
 RATE_LIMIT_MAX         = env_int("RATE_LIMIT_MAX", 30)
 RATE_LIMIT_WINDOW      = env_int("RATE_LIMIT_WINDOW", 60)
 
+REDIS_URL              = os.environ.get("UPSTASH_REDIS_REST_URL", "")
+REDIS_TOKEN            = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+DB_PATH                = "/tmp/photon_auth_cache.db"
+CACHE_SECONDS          = 3600
+
 PLAYFAB_TIMEOUT        = 8
+META_TIMEOUT           = 8
 
 PLAYFAB_ID_RE          = re.compile(r"^[A-F0-9]{16}$", re.I)
 PLACEHOLDER_VALUES     = {"", "editor", "none", "null"}
 
-SENSITIVE_KEYS = {"token", "photontoken", "sessionticket", "ticket", "secret",
-                  "attestation", "signature", "nonce", "challenge_nonce"}
-
-
-def redact_dict(d: Any) -> Any:
-    if not isinstance(d, dict):
-        return d
-    return {k: (redact(str(v), 6) if str(k).lower() in SENSITIVE_KEYS else v) for k, v in d.items()}
-
-
-# Fields stripped before forwarding to PlayFab (Meta / device fingerprint data
-# should not leak into the PlayFab call).
 META_FIELDS = {
-    "oculus_id", "org_scoped_id",
-    "nonce", "challenge_nonce", "attestation",
+    "oculus_id", "nonce", "attestation",
     "hardwareid", "hardware_id", "hwid",
     "integrity", "signature", "apkhash", "blake2hash", "certinfo",
     "sessionticket", "platform", "os", "secret", "package",
@@ -198,11 +188,66 @@ def rate_limited(ip: str) -> bool:
 
 
 def client_ip() -> str:
-    for h in ("X-Vercel-Forwarded-For", "X-Real-IP"):
-        v = request.headers.get(h, "").strip()
-        if v:
-            return v.split(",")[0].strip()
+    xff = request.headers.get("X-Forwarded-For", "")
+    if xff:
+        return xff.split(",")[0].strip()
     return request.remote_addr or "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Cache
+# ---------------------------------------------------------------------------
+def cache_init() -> None:
+    if REDIS_URL and REDIS_TOKEN:
+        return
+    try:
+        with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS verified (key TEXT PRIMARY KEY, expires REAL)")
+            db.commit()
+    except Exception as e:
+        log.warning("Cache init failed: %s", e)
+
+
+def cache_key(oculus_id: str, nonce: str, attestation: str) -> str:
+    return hashlib.sha256(f"{oculus_id}|{nonce}|{attestation}".encode()).hexdigest()
+
+
+def cache_has(key: str) -> bool:
+    if REDIS_URL and REDIS_TOKEN:
+        try:
+            r = requests.get(f"{REDIS_URL}/get/verified:{key}",
+                             headers={"Authorization": f"Bearer {REDIS_TOKEN}"}, timeout=5)
+            return r.json().get("result") is not None
+        except Exception:
+            return False
+    try:
+        with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
+            row = db.execute("SELECT expires FROM verified WHERE key = ?", (key,)).fetchone()
+        return bool(row and row[0] > time.time())
+    except Exception:
+        return False
+
+
+def cache_add(key: str) -> None:
+    if REDIS_URL and REDIS_TOKEN:
+        try:
+            requests.post(f"{REDIS_URL}/set/verified:{key}/1?EX={CACHE_SECONDS}",
+                          headers={"Authorization": f"Bearer {REDIS_TOKEN}"}, timeout=5)
+        except Exception as e:
+            log.warning("Cache write failed: %s", e)
+        return
+    try:
+        with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
+            now = time.time()
+            db.execute("DELETE FROM verified WHERE expires < ?", (now,))
+            db.execute("INSERT OR REPLACE INTO verified (key, expires) VALUES (?, ?)",
+                       (key, now + CACHE_SECONDS))
+            db.commit()
+    except Exception as e:
+        log.warning("Cache write failed: %s", e)
+
+
+cache_init()
 
 
 # ---------------------------------------------------------------------------
@@ -333,6 +378,63 @@ def hwid_banned(hwid: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Meta / Oculus
+# ---------------------------------------------------------------------------
+def validate_nonce(user_id: str, nonce: str) -> Optional[str]:
+    if not ACCESS_TOKEN:
+        return None
+    try:
+        r = requests.post(
+            "https://graph.oculus.com/user_nonce_validate",
+            data={"access_token": ACCESS_TOKEN, "nonce": nonce, "user_id": user_id},
+            timeout=META_TIMEOUT,
+        )
+        r.raise_for_status()
+        if not r.json().get("is_valid"):
+            return None
+
+        r = requests.get(
+            f"https://graph.oculus.com/{user_id}",
+            params={"access_token": ACCESS_TOKEN, "fields": "org_scoped_id"},
+            timeout=META_TIMEOUT,
+        )
+        r.raise_for_status()
+        return r.json().get("org_scoped_id")
+    except Exception as e:
+        log.warning("Nonce validate failed: %s", e)
+        return None
+
+
+def check_attestation(token: str) -> Tuple[bool, str]:
+    if not ACCESS_TOKEN:
+        return False, "ACCESS_TOKEN not configured"
+    try:
+        r = requests.get(
+            "https://graph.oculus.com/platform_integrity/verify",
+            params={"token": token, "access_token": ACCESS_TOKEN},
+            timeout=META_TIMEOUT,
+        )
+        data = r.json()
+    except Exception as e:
+        log.warning("Attestation request failed: %s", e)
+        return False, "Attestation service unreachable"
+
+    if not data.get("data"):
+        return False, "Empty attestation response"
+
+    entry = data["data"][0]
+    msg = entry.get("message")
+    if msg == "invalid signature":
+        return False, "Invalid attestation signature"
+    if msg == "token expired":
+        return False, "Attestation token expired"
+    if msg != "success":
+        return False, f"Invalid attestation token ({msg})"
+
+    return True, ""
+
+
+# ---------------------------------------------------------------------------
 # Response helpers
 # ---------------------------------------------------------------------------
 def photon_ok(playfab_data: dict):
@@ -362,11 +464,18 @@ def photon_authenticate():
 
     log.info("=" * 70)
     log.info("NEW AUTH REQUEST from %s  method=%s", ip, request.method)
-    log.info("Query args (redacted): %s", redact_dict(request.args.to_dict()))
+    log.info("Headers: %s", dict(request.headers))
+    log.info("Query args: %s", dict(request.args))
 
     body = get_body()
     if body:
-        log.info("Body (redacted): %s", json.dumps(redact_dict(body), indent=2, default=str))
+        safe_body = {}
+        for k, v in body.items():
+            if k in ("token", "sessionticket", "secret", "attestation", "signature"):
+                safe_body[k] = redact(str(v), 12)
+            else:
+                safe_body[k] = v
+        log.info("Body (redacted): %s", json.dumps(safe_body, indent=2, default=str))
     else:
         log.info("No JSON body")
 
@@ -381,7 +490,7 @@ def photon_authenticate():
         {
             **detail,
             "Body keys": list(body.keys()) if body else "none",
-            "Query": redact_dict(request.args.to_dict()),
+            "Query": dict(request.args),
         },
         color=0x5865F2,
     )
@@ -393,11 +502,9 @@ def photon_authenticate():
     if PHOTON_SECRET:
         supplied = get_param(body, "secret")
         log.info("Secret check: supplied=%s", redact(supplied, 6))
-        if (REQUIRE_SECRET and not supplied) or (
-            supplied and not hmac.compare_digest(str(supplied), PHOTON_SECRET)
-        ):
+        if supplied and not hmac.compare_digest(str(supplied), PHOTON_SECRET):
             return photon_fail("Forbidden (bad secret)", alert=True, detail=detail)
-        log.info("Secret OK")
+        log.info("Secret OK (or not sent)")
 
     # 2) Core credentials
     username       = get_param(body, "username", "userid", "playfabid")
@@ -438,7 +545,7 @@ def photon_authenticate():
     else:
         log.info("No HWID sent")
 
-    # 5) Integrity flag
+    # 5) Integrity flag (this one *is* arriving)
     integrity = get_param(body, "integrity").lower() or "ok"
     detail["Integrity"] = integrity
     log.info("integrity=%s", integrity)
@@ -459,20 +566,24 @@ def photon_authenticate():
     log.info("apkHash=%s  certInfo=%s  signature=%s  sessionTicket=%s",
              bool(apk_h), bool(cert), bool(sig), bool(session_ticket))
 
+    # Strict HMAC / pin checks are OFF by default because Photon does not send the data
     if REQUIRE_INTEGRITY_HMAC and TOKEN_SECRET:
         log.info("Strict integrity HMAC is enabled")
         if not sig or not apk_h or not cert:
             log.warning("Strict mode on but data missing – allowing for now")
         else:
+            # Cert pin
             if CERT_DIGESTS:
                 cert_hash = sha256_hex(cert)
                 if cert_hash not in CERT_DIGESTS:
                     detail["CertHash"] = cert_hash
                     return photon_fail("Invalid signing certificate", alert=True, detail=detail)
 
+            # APK pin
             if EXPECTED_APK_SHA256 and not safe_equal(apk_h, EXPECTED_APK_SHA256):
                 return photon_fail("Modified APK detected", alert=True, detail=detail)
 
+            # HMAC
             expected = compute_sig(username, session_ticket, apk_h, blake2_h, cert, integrity)
             if not safe_equal(sig, expected):
                 return photon_fail("Invalid integrity signature", alert=True, detail=detail)
@@ -485,6 +596,34 @@ def photon_authenticate():
     if not playfab:
         return photon_fail(playfab_error, alert=True, detail=detail)
 
+    # 8) Meta / Oculus (optional)
+    oculus_id   = get_param(body, "oculus_id")
+    nonce       = get_param(body, "nonce")
+    attestation = get_param(body, "attestation")
+    detail["OculusId"] = oculus_id or "—"
+
+    if attestation or REQUIRE_ATTESTATION:
+        if not (oculus_id and nonce and attestation):
+            if REQUIRE_ATTESTATION:
+                return photon_fail("Missing Oculus verification data", alert=True, detail=detail)
+            log.info("Oculus data incomplete – skipping")
+        else:
+            key = cache_key(oculus_id, nonce, attestation)
+            if not cache_has(key):
+                org = validate_nonce(oculus_id, nonce)
+                if not org:
+                    return photon_fail("Oculus user verification failed", alert=True, detail=detail)
+
+                ok, reason = check_attestation(attestation)
+                if not ok:
+                    detail["Reason"] = reason
+                    return photon_fail(f"Integrity check failed: {reason}", alert=True, detail=detail)
+
+                cache_add(key)
+                detail["OrgScopedId"] = org
+                log.info("Attestation OK")
+
+    # Success
     elapsed = round((time.time() - start) * 1000)
     detail["ElapsedMs"] = elapsed
     log.info("SUCCESS for %s in %d ms", username, elapsed)
@@ -511,6 +650,7 @@ def health():
         "status": "ok" if not missing else "misconfigured",
         "service": "unity-tag-photon-auth",
         "require_android": REQUIRE_ANDROID,
+        "require_attestation": REQUIRE_ATTESTATION,
         "require_integrity_hmac": REQUIRE_INTEGRITY_HMAC,
         "missing": missing,
         "time": datetime.now(timezone.utc).isoformat(),
